@@ -1,4 +1,5 @@
 #pragma once
+#include <arch/aarch64/cpu/boot.hpp>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -61,30 +62,41 @@ public:
   void init();
   bool addTask(const char *name, void (*entryPoint)(), int priority = 1,
                TaskState initialState = TaskState::Runnable,
-               TaskKind kind = TaskKind::Kernel);
+               TaskKind kind = TaskKind::Kernel, int cpuAffinity = 0);
+  bool addTaskOnCore(const char *name, void (*entryPoint)(), size_t coreId,
+                     int priority = 1,
+                     TaskState initialState = TaskState::Runnable,
+                     TaskKind kind = TaskKind::Kernel);
+  bool runTaskOnCore(const char *name, void (*entryPoint)(), size_t coreId,
+                     int priority = 1, TaskKind kind = TaskKind::Kernel);
+  bool startCore(size_t coreId, uint64_t timeoutMillis = 1000);
+  [[noreturn]] void runSecondaryCoreLoop();
   void schedule();
   void yieldCurrent();
   void blockCurrent(WaitReason waitReason);
   bool wakeTask(int taskId);
   Task *current();
   const Task *current() const;
+  Task *currentForCore(size_t coreId);
+  const Task *currentForCore(size_t coreId) const;
   Task *findById(int taskId);
   const Task *findById(int taskId) const;
   size_t taskCountActive() const;
   size_t runnableCount() const;
   size_t blockedCount() const;
-  int currentTask = -1;
 
 private:
-  Task *pickNextTask();
-  Task *idleTask();
+  Task *pickNextTask(size_t coreId);
+  Task *idleTask(size_t coreId);
+  static void secondaryCoreEntry(size_t coreId);
   static bool isRunnableState(TaskState state);
   static const char *stateName(TaskState state);
   static const char *waitReasonName(WaitReason waitReason);
 
   Task tasks[MAX_TASKS];
-  int taskCount = 0;
-  int idCounter;
+  int currentTasks[CPU::Boot::MAX_CORES] = {};
+  volatile int taskCount = 0;
+  int idCounter = 1000;
 };
 
 extern TaskManager taskManager;
@@ -92,4 +104,6 @@ extern TaskManager taskManager;
 namespace Tasks {
 void yield();
 void block(WaitReason waitReason);
+bool runOnCore(const char *name, void (*entryPoint)(), size_t coreId,
+               int priority = 1, TaskKind kind = TaskKind::Kernel);
 } // namespace Tasks

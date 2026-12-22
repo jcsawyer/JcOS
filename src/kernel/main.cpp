@@ -24,19 +24,8 @@
 
 namespace {
 
-volatile uint64_t gSecondaryCoreReportedId = ~0ULL;
-volatile uint64_t gSecondaryCoreHeartbeats = 0;
-
-void secondaryCoreEntry(size_t coreId) {
-  const uint64_t actualCoreId = static_cast<uint64_t>(CPU::currentCoreId());
-  __atomic_store_n(&gSecondaryCoreReportedId, actualCoreId, __ATOMIC_RELEASE);
-  __atomic_store_n(&gSecondaryCoreHeartbeats, 1, __ATOMIC_RELEASE);
-  (void)coreId;
-
-  while (true) {
-    CPU::waitForEvent();
-  }
-}
+volatile uint64_t gMemoryUiDemoCoreId = ~0ULL;
+volatile uint64_t gMemoryUiDemoIterations = 0;
 
 } // namespace
 
@@ -147,6 +136,13 @@ void memoryUiDemoTask() {
   size_t allocationIndex = 0;
 
   while (1) {
+    __atomic_store_n(&gMemoryUiDemoCoreId,
+                     static_cast<uint64_t>(CPU::currentCoreId()),
+                     __ATOMIC_RELEASE);
+    const uint64_t nextIteration =
+        __atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&gMemoryUiDemoIterations, nextIteration, __ATOMIC_RELEASE);
+
     const size_t allocationSize = allocationSizes[allocationIndex];
     allocationIndex = (allocationIndex + 1) % allocationCount;
 
@@ -221,27 +217,6 @@ void memoryUiDemoTask() {
   info("Timer test, spinning for 1 second...");
   timeManager->spinFor(Time::Duration::from_secs(1));
 
-  if (CPU::Boot::DTB::cpuCoreCount() != 1) {
-    info("Releasing secondary core 1...");
-    if (CPU::Boot::bootSecondaryCore(1, secondaryCoreEntry) &&
-        CPU::Boot::waitForCoreOnline(1, 1000)) {
-      const Time::Duration heartbeatDeadline =
-          timeManager->uptime() + Time::Duration::from_millis(200);
-      while (__atomic_load_n(&gSecondaryCoreHeartbeats, __ATOMIC_ACQUIRE) ==
-                 0 &&
-             timeManager->uptime() < heartbeatDeadline) {
-        CPU::nop();
-      }
-      info("Secondary core 1 online (MPIDR core id=%lu, heartbeats=%lu)",
-           static_cast<unsigned long>(__atomic_load_n(&gSecondaryCoreReportedId,
-                                                      __ATOMIC_ACQUIRE)),
-           static_cast<unsigned long>(__atomic_load_n(&gSecondaryCoreHeartbeats,
-                                                      __ATOMIC_ACQUIRE)));
-    } else {
-      warn("Secondary core 1 failed to come online");
-    }
-  }
-
   // Uncomment to verify backtrace output on a real device from the boot/kernel
   // stack. This intentionally triggers a synchronous abort.
   // verifyBacktraceFromKernelMain();
@@ -255,7 +230,28 @@ void memoryUiDemoTask() {
       Driver::BSP::RaspberryPi::RaspberryPi::getTouchPanel(), display);
   uiRuntime->registerInputSource(&touchInputSource);
   uiRuntime->start();
-  taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+
+  if (CPU::Boot::DTB::cpuCoreCount() != 1) {
+    info("Starting task 'memory-ui-demo' on core 1...");
+    if (Tasks::runOnCore("memory-ui-demo", memoryUiDemoTask, 1, 2)) {
+      const Time::Duration demoDeadline =
+          timeManager->uptime() + Time::Duration::from_millis(500);
+      while (__atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE) == 0 &&
+             timeManager->uptime() < demoDeadline) {
+        CPU::nop();
+      }
+      info("Task 'memory-ui-demo' running on core %lu (iterations=%lu)",
+           static_cast<unsigned long>(
+               __atomic_load_n(&gMemoryUiDemoCoreId, __ATOMIC_ACQUIRE)),
+           static_cast<unsigned long>(
+               __atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE)));
+    } else {
+      warn("Failed to start 'memory-ui-demo' on core 1; falling back to core 0");
+      taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+    }
+  } else {
+    taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+  }
   taskManager.addTask("idle", idleTask, 1, TaskState::Idle);
 
   info("Starting cooperative scheduler");
