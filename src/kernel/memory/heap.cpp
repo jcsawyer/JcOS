@@ -67,7 +67,7 @@ void HeapAllocator::init(size_t start, size_t size) {
 
   heapStart = start;
   heapSize = size;
-  usedBytes_ = 0;
+  __atomic_store_n(&usedBytes_, 0, __ATOMIC_RELEASE);
   freeList = reinterpret_cast<FreeBlock *>(start);
   freeList->size = size;
   freeList->next = nullptr;
@@ -129,7 +129,7 @@ void *HeapAllocator::allocate(size_t size, size_t alignment) {
     header->blockSize = totalSize;
     header->requestedSize = size;
     header->blockStart = blockStart;
-    usedBytes_ += totalSize;
+    __atomic_store_n(&usedBytes_, usedBytes_ + totalSize, __ATOMIC_RELEASE);
 
     void *result = reinterpret_cast<void *>(userStart);
     debugPrintAllocation("Allocation", result, size);
@@ -187,7 +187,8 @@ void HeapAllocator::deallocate(void *ptr) noexcept {
     panic("Kernel heap free outside heap bounds");
   }
 
-  usedBytes_ -= header->blockSize;
+  __atomic_store_n(&usedBytes_, usedBytes_ - header->blockSize,
+                   __ATOMIC_RELEASE);
 
   FreeBlock *block = reinterpret_cast<FreeBlock *>(header->blockStart);
   block->size = header->blockSize;
@@ -197,8 +198,9 @@ void HeapAllocator::deallocate(void *ptr) noexcept {
 }
 
 void HeapAllocator::printUsage() const {
-  printUsageLine("Used", usedBytes_);
-  printUsageLine("Free", heapSize - usedBytes_);
+  const size_t used = usedBytes();
+  printUsageLine("Used", used);
+  printUsageLine("Free", heapSize - used);
 }
 
 HeapAllocator &kernel_heap_allocator() { return gKernelHeapAllocator; }

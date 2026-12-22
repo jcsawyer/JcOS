@@ -16,7 +16,9 @@ public:
   void deallocate(void *ptr) noexcept;
   void printUsage() const;
   bool isInitialized() const { return initialized; }
-  size_t usedBytes() const { return usedBytes_; }
+  size_t usedBytes() const {
+    return __atomic_load_n(&usedBytes_, __ATOMIC_ACQUIRE);
+  }
   size_t totalBytes() const { return heapSize; }
 
 private:

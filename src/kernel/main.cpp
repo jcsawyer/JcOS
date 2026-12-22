@@ -229,28 +229,40 @@ void memoryUiDemoTask() {
   static UI::TouchInputSource touchInputSource(
       Driver::BSP::RaspberryPi::RaspberryPi::getTouchPanel(), display);
   uiRuntime->registerInputSource(&touchInputSource);
-  uiRuntime->start();
 
-  if (CPU::Boot::DTB::cpuCoreCount() != 1) {
-    info("Starting task 'memory-ui-demo' on core 1...");
-    if (Tasks::runOnCore("memory-ui-demo", memoryUiDemoTask, 1, 2)) {
-      const Time::Duration demoDeadline =
-          timeManager->uptime() + Time::Duration::from_millis(500);
-      while (__atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE) == 0 &&
-             timeManager->uptime() < demoDeadline) {
-        CPU::nop();
-      }
-      info("Task 'memory-ui-demo' running on core %lu (iterations=%lu)",
-           static_cast<unsigned long>(
-               __atomic_load_n(&gMemoryUiDemoCoreId, __ATOMIC_ACQUIRE)),
-           static_cast<unsigned long>(
-               __atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE)));
-    } else {
-      warn("Failed to start 'memory-ui-demo' on core 1; falling back to core 0");
-      taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+  constexpr size_t kUiCoreId = 1;
+  if (taskManager.availableCoreCount() > 1 &&
+      taskManager.reserveCore(kUiCoreId, "ui-runtime")) {
+    uiRuntime->startInputOnCore(0);
+    uiRuntime->startOnCore(kUiCoreId, true);
+    const Time::Duration uiDeadline =
+        timeManager->uptime() + Time::Duration::from_millis(500);
+    while (uiRuntime->pumpCount() == 0 && timeManager->uptime() < uiDeadline) {
+      CPU::nop();
     }
+    info("UI runtime active on core %lu (reserved=%s, pumps=%lu)",
+         static_cast<unsigned long>(uiRuntime->activeCoreId()),
+         uiRuntime->isRunningOnReservedCore() ? "yes" : "no",
+         static_cast<unsigned long>(uiRuntime->pumpCount()));
   } else {
-    taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+    uiRuntime->start();
+  }
+
+  // General tasks are automatically placed onto the least-loaded non-reserved
+  // core (skipping the reserved UI core).
+  taskManager.addTask("memory-ui-demo", memoryUiDemoTask, 2);
+  const Time::Duration demoDeadline =
+      timeManager->uptime() + Time::Duration::from_millis(500);
+  while (__atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE) == 0 &&
+         timeManager->uptime() < demoDeadline) {
+    CPU::nop();
+  }
+  if (__atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE) > 0) {
+    info("Task 'memory-ui-demo' running on core %lu (iterations=%lu)",
+         static_cast<unsigned long>(
+             __atomic_load_n(&gMemoryUiDemoCoreId, __ATOMIC_ACQUIRE)),
+         static_cast<unsigned long>(
+             __atomic_load_n(&gMemoryUiDemoIterations, __ATOMIC_ACQUIRE)));
   }
   taskManager.addTask("idle", idleTask, 1, TaskState::Idle);
 

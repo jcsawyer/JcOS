@@ -98,6 +98,7 @@ public:
 
   void setClipRect(const Rect &rect);
   void resetClipRect();
+  bool intersectsClip(const Rect &rect) const;
 
   void clear(uint16_t color);
   void fillRect(const Rect &rect, uint16_t color);
@@ -170,8 +171,18 @@ public:
 
   void init(Driver::Display::Display *display);
   void start();
+  bool startOnCore(size_t coreId, bool reservedCore = true);
+  bool startInputOnCore(size_t coreId);
 
   bool isReady() const { return ready; }
+  size_t renderCoreId() const { return uiCoreId; }
+  bool isRunningOnReservedCore() const { return uiCoreReserved; }
+  size_t activeCoreId() const {
+    return __atomic_load_n(&lastActiveCoreId, __ATOMIC_ACQUIRE);
+  }
+  uint64_t pumpCount() const {
+    return __atomic_load_n(&totalPumpCount, __ATOMIC_ACQUIRE);
+  }
   const UiSettings &settings() const { return uiSettings; }
   const PointerPresentation &pointerState() const {
     return pointerPresentation;
@@ -183,14 +194,13 @@ public:
 
 private:
   static constexpr size_t maxDirtyRects = 8;
-  static constexpr size_t maxInputEvents = 16;
+  static constexpr size_t maxInputEvents = 32;
   static constexpr size_t maxInputSources = 4;
 
   struct EventQueue {
     InputEvent events[maxInputEvents] = {};
-    size_t readIndex = 0;
-    size_t writeIndex = 0;
-    size_t count = 0;
+    volatile size_t readIndex = 0;
+    volatile size_t writeIndex = 0;
 
     bool push(const InputEvent &event);
     Optional<InputEvent> pop();
@@ -199,6 +209,7 @@ private:
   Runtime() = default;
 
   static void taskEntry();
+  static void inputTaskEntry();
 
   void pump();
   bool pollInputSources();
@@ -224,6 +235,11 @@ private:
   size_t inputSourceCount = 0;
   Time::Duration lastTickAt = Time::Duration::zero();
   Time::Duration lastRenderAt = Time::Duration::zero();
+  size_t uiCoreId = 0;
+  bool uiCoreReserved = false;
+  bool externalInputPolling = false;
+  volatile size_t lastActiveCoreId = static_cast<size_t>(-1);
+  volatile uint64_t totalPumpCount = 0;
   bool ready = false;
   bool started = false;
   bool fullRedrawPending = false;

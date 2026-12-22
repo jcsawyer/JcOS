@@ -1,9 +1,11 @@
 #include "ui.hpp"
 
+#include <arch/cpu.hpp>
 #include <common.hpp>
 #include <memory_usage_footer.hpp>
 #include <panic.hpp>
 #include <print.hpp>
+#include <stdio/printf.h>
 #include <task.hpp>
 #include <time.hpp>
 
@@ -233,20 +235,24 @@ class HomeScreen : public View {
 public:
   void layout(const Rect &bounds) override {
     frame = bounds;
-    pendingInvalidation = frame;
-    hasPendingInvalidation = true;
+    pendingInvalidationCount = 0;
+    queueInvalidation(frame);
   }
 
   void render(Surface &surface) override {
-    surface.drawString(Point{frame.x + 18, frame.y + 18}, "JcOS", accentColor,
-                       backgroundColor, 3);
-    surface.drawString(Point{frame.x + 18, frame.y + 50}, "Kernel UI shell",
-                       textColor, backgroundColor, 1);
-    surface.drawString(Point{frame.x + 18, frame.y + 76}, "Version 0.1.0",
-                       mutedColor, backgroundColor, 1);
+    if (surface.intersectsClip(
+            Rect{frame.x + 18, frame.y + 18, frame.width > 36 ? frame.width - 36 : frame.width, 70})) {
+      surface.drawString(Point{frame.x + 18, frame.y + 18}, "JcOS", accentColor,
+                         backgroundColor, 3);
+      surface.drawString(Point{frame.x + 18, frame.y + 50}, "Kernel UI shell",
+                         textColor, backgroundColor, 1);
+      surface.drawString(Point{frame.x + 18, frame.y + 76}, "Version 0.1.0",
+                         mutedColor, backgroundColor, 1);
+    }
 
     renderLogo(surface);
     renderStats(surface);
+    renderTaskList(surface);
   }
 
   bool handleInput(const InputEvent &event) override {
@@ -263,48 +269,59 @@ public:
   bool tick(const Time::Duration &now) override {
     const unsigned long uptimeSeconds =
         static_cast<unsigned long>(now.as_secs());
+    bool changed = false;
+
     if (!initialized) {
       initialized = true;
       previousUptimeSeconds = uptimeSeconds;
       lastUptimeSeconds = uptimeSeconds;
       markStatsDirty();
-      return true;
-    }
-
-    if (uptimeSeconds != lastUptimeSeconds) {
+      changed = true;
+    } else if (uptimeSeconds != lastUptimeSeconds) {
       previousUptimeSeconds = lastUptimeSeconds;
       lastUptimeSeconds = uptimeSeconds;
       markUptimeDirty();
-      return true;
+      changed = true;
     }
 
-    return false;
+    if (refreshTaskSnapshot()) {
+      changed = true;
+    }
+
+    return changed;
   }
 
   Optional<Rect> takeInvalidation() override {
-    if (!hasPendingInvalidation) {
+    if (pendingInvalidationCount == 0) {
       return Optional<Rect>();
     }
 
-    Rect region = pendingInvalidation;
-    hasPendingInvalidation = false;
+    Rect region = pendingInvalidations[0];
+    for (size_t i = 1; i < pendingInvalidationCount; ++i) {
+      pendingInvalidations[i - 1] = pendingInvalidations[i];
+    }
+    --pendingInvalidationCount;
     return Optional<Rect>(region);
   }
 
 private:
-  void mergeInvalidation(const Rect &region) {
+  static constexpr size_t maxPendingInvalidations = 8;
+
+  void queueInvalidation(const Rect &region) {
     if (region.empty()) {
       return;
     }
 
-    if (!hasPendingInvalidation) {
-      pendingInvalidation = region;
-      hasPendingInvalidation = true;
+    if (pendingInvalidationCount < maxPendingInvalidations) {
+      pendingInvalidations[pendingInvalidationCount++] = region;
       return;
     }
 
-    pendingInvalidation = unionRect(pendingInvalidation, region);
+    pendingInvalidations[maxPendingInvalidations - 1] =
+        unionRect(pendingInvalidations[maxPendingInvalidations - 1], region);
   }
+
+  void mergeInvalidation(const Rect &region) { queueInvalidation(region); }
 
   void markUptimeDirty() {
     const int statsY = frame.y + 210;
@@ -339,7 +356,155 @@ private:
     mergeInvalidation(Rect{frame.x + 214, statsY + 52, 128, 34});
   }
 
+  void markTaskListRowDirty(size_t rowIndex) {
+    const int rowY = frame.y + 332 + static_cast<int>(rowIndex * 14);
+    if (rowY >= frame.bottom()) {
+      return;
+    }
+    const unsigned int width = frame.width > 36 ? frame.width - 36 : frame.width;
+    mergeInvalidation(Rect{frame.x + 18, rowY, width, 10});
+  }
+
+  static TaskState effectiveDisplayState(const TaskSnapshot &task) {
+    const bool runningNow =
+        task.isCurrentOnCore && task.state != TaskState::Idle;
+    return runningNow ? TaskState::Running : task.state;
+  }
+
+  bool refreshTaskSnapshot() {
+    TaskSnapshot current[MAX_TASKS] = {};
+    const size_t count = taskManager.snapshotTasks(current, MAX_TASKS);
+    const size_t maxCount = count > lastTaskCount ? count : lastTaskCount;
+    bool anyChanged = false;
+
+    for (size_t i = 0; i < maxCount; ++i) {
+      bool rowChanged = false;
+      if (i >= count || i >= lastTaskCount) {
+        rowChanged = true;
+      } else if (current[i].id != lastTasks[i].id ||
+                 current[i].cpuAffinity != lastTasks[i].cpuAffinity ||
+                 effectiveDisplayState(current[i]) !=
+                     effectiveDisplayState(lastTasks[i])) {
+        rowChanged = true;
+      }
+
+      if (rowChanged) {
+        markTaskListRowDirty(i);
+        anyChanged = true;
+      }
+    }
+
+    if (anyChanged) {
+      lastTaskCount = count;
+      for (size_t i = 0; i < count; ++i) {
+        lastTasks[i] = current[i];
+      }
+    }
+
+    return anyChanged;
+  }
+
+  void renderTaskList(Surface &surface) {
+    const int taskListY = frame.y + 304;
+    const unsigned int listWidth =
+        frame.width > 36 ? frame.width - 36 : frame.width;
+    const unsigned int availableHeight =
+        frame.bottom() > taskListY
+            ? static_cast<unsigned int>(frame.bottom() - taskListY)
+            : 0;
+    if (availableHeight == 0 ||
+        !surface.intersectsClip(
+            Rect{frame.x + 18, taskListY, listWidth, availableHeight})) {
+      return;
+    }
+
+    const int left = frame.x + 18;
+    const int coreCol = left;
+    const int stateCol = left + 36;
+    const int nameCol = left + 78;
+
+    if (surface.intersectsClip(Rect{left, taskListY, listWidth, 24})) {
+      Runtime *runtime = Runtime::GetInstance();
+      char uiCoreHeader[24];
+      snprintf_(uiCoreHeader, sizeof(uiCoreHeader), "UI:C%lu%s",
+                static_cast<unsigned long>(runtime->renderCoreId()),
+                runtime->isRunningOnReservedCore() ? " (RSV)" : "");
+
+      surface.drawString(Point{left, taskListY}, "Tasks", accentColor,
+                         backgroundColor, 1);
+      surface.drawString(Point{frame.x + 220, taskListY}, uiCoreHeader,
+                         mutedColor, backgroundColor, 1);
+
+      surface.drawString(Point{coreCol, taskListY + 14}, "CORE", mutedColor,
+                         backgroundColor, 1);
+      surface.drawString(Point{stateCol, taskListY + 14}, "STATE", mutedColor,
+                         backgroundColor, 1);
+      surface.drawString(Point{nameCol, taskListY + 14}, "NAME", mutedColor,
+                         backgroundColor, 1);
+    }
+
+    const int rowStartY = taskListY + 28;
+    const int rowStep = 14;
+    const int maxNameChars =
+        frame.right() > (nameCol + 18)
+            ? (frame.right() - 18 - nameCol) / 6
+            : 16;
+
+    for (size_t i = 0; i < lastTaskCount; ++i) {
+      const int rowY = rowStartY + static_cast<int>(i * rowStep);
+      if (rowY + 8 > frame.bottom()) {
+        break;
+      }
+      if (!surface.intersectsClip(Rect{left, rowY, listWidth, 10})) {
+        continue;
+      }
+
+      const TaskSnapshot &task = lastTasks[i];
+      const TaskState displayState = effectiveDisplayState(task);
+
+      char coreLabel[8];
+      snprintf_(coreLabel, sizeof(coreLabel), "C%d", task.cpuAffinity);
+
+      uint16_t stateColor = textColor;
+      if (displayState == TaskState::Running) {
+        stateColor = accentColor;
+      } else if (displayState == TaskState::Idle ||
+                 displayState == TaskState::Blocked) {
+        stateColor = mutedColor;
+      }
+
+      const uint16_t nameColor =
+          displayState == TaskState::Idle ? mutedColor : textColor;
+
+      char truncatedName[40];
+      const char *srcName = task.name != nullptr ? task.name : "(unnamed)";
+      size_t copyLimit = sizeof(truncatedName) - 1;
+      if (maxNameChars > 0 && static_cast<size_t>(maxNameChars) < copyLimit) {
+        copyLimit = static_cast<size_t>(maxNameChars);
+      }
+      size_t idx = 0;
+      while (idx < copyLimit && srcName[idx] != '\0') {
+        truncatedName[idx] = srcName[idx];
+        ++idx;
+      }
+      truncatedName[idx] = '\0';
+
+      surface.drawString(Point{coreCol, rowY}, coreLabel, mutedColor,
+                         backgroundColor, 1);
+      surface.drawString(Point{stateCol, rowY},
+                         TaskManager::shortStateName(displayState), stateColor,
+                         backgroundColor, 1);
+      surface.drawString(Point{nameCol, rowY}, truncatedName, nameColor,
+                         backgroundColor, 1);
+    }
+  }
+
   void renderLogo(Surface &surface) {
+    if (!surface.intersectsClip(
+            Rect{frame.x + 18, frame.y + 110, frame.width > 36 ? frame.width - 36 : frame.width, 82})) {
+      return;
+    }
+
     static const char *logo[] = {
         "    __",
         "   |  |    _____ _____",
@@ -357,6 +522,10 @@ private:
 
   void renderStats(Surface &surface) {
     const int statsY = frame.y + 210;
+    if (!surface.intersectsClip(
+            Rect{frame.x + 18, statsY, frame.width > 36 ? frame.width - 36 : frame.width, 84})) {
+      return;
+    }
     const int left = frame.x + 18;
     const int right = frame.x + 220;
 
@@ -405,13 +574,15 @@ private:
   }
 
   Rect frame{};
-  Rect pendingInvalidation{};
-  bool hasPendingInvalidation = false;
+  Rect pendingInvalidations[maxPendingInvalidations] = {};
+  size_t pendingInvalidationCount = 0;
   bool initialized = false;
   unsigned long previousUptimeSeconds = 0;
   unsigned long lastUptimeSeconds = 0;
   unsigned long eventCount = 0;
   InputEventType lastEvent = InputEventType::Tick;
+  TaskSnapshot lastTasks[MAX_TASKS] = {};
+  size_t lastTaskCount = 0;
 };
 
 } // namespace
@@ -596,6 +767,10 @@ void Surface::setClipRect(const Rect &rect) { clipRect = clipped(rect); }
 
 void Surface::resetClipRect() { clipRect = bounds(); }
 
+bool Surface::intersectsClip(const Rect &rect) const {
+  return !clipped(rect).empty();
+}
+
 void Surface::clear(uint16_t color) {
   if (display == nullptr) {
     return;
@@ -623,11 +798,14 @@ void Surface::fillRect(const Rect &rect, uint16_t color) {
 void Surface::drawMonoGlyph(const Point &origin, char value,
                             uint16_t foreground, uint16_t background,
                             unsigned int scale) {
-  const Driver::Display::Glyph5x7 &glyph =
-      Driver::Display::lookupGlyph5x7(value);
-
   const unsigned int glyphHeight = 7 * scale;
   const unsigned int glyphAdvance = 6 * scale;
+  if (!intersectsClip(Rect{origin.x, origin.y, glyphAdvance, glyphHeight})) {
+    return;
+  }
+
+  const Driver::Display::Glyph5x7 &glyph =
+      Driver::Display::lookupGlyph5x7(value);
 
   fillRect(Rect{origin.x, origin.y, glyphAdvance, glyphHeight}, background);
 
@@ -823,24 +1001,28 @@ void renderDirtyRegion(Surface &surface, ScreenManager &screenManager,
 } // namespace
 
 bool Runtime::EventQueue::push(const InputEvent &event) {
-  if (count >= maxInputEvents) {
+  const size_t write = __atomic_load_n(&writeIndex, __ATOMIC_RELAXED);
+  const size_t nextWrite = (write + 1) % maxInputEvents;
+  const size_t read = __atomic_load_n(&readIndex, __ATOMIC_ACQUIRE);
+  if (nextWrite == read) {
     return false;
   }
 
-  events[writeIndex] = event;
-  writeIndex = (writeIndex + 1) % maxInputEvents;
-  ++count;
+  events[write] = event;
+  __atomic_store_n(&writeIndex, nextWrite, __ATOMIC_RELEASE);
   return true;
 }
 
 Optional<InputEvent> Runtime::EventQueue::pop() {
-  if (count == 0) {
+  const size_t read = __atomic_load_n(&readIndex, __ATOMIC_RELAXED);
+  const size_t write = __atomic_load_n(&writeIndex, __ATOMIC_ACQUIRE);
+  if (read == write) {
     return Optional<InputEvent>();
   }
 
-  InputEvent event = events[readIndex];
-  readIndex = (readIndex + 1) % maxInputEvents;
-  --count;
+  InputEvent event = events[read];
+  const size_t nextRead = (read + 1) % maxInputEvents;
+  __atomic_store_n(&readIndex, nextRead, __ATOMIC_RELEASE);
   return Optional<InputEvent>(event);
 }
 
@@ -879,13 +1061,30 @@ void Runtime::init(Driver::Display::Display *newDisplay) {
   fullRedrawPending = true;
 }
 
-void Runtime::start() {
+void Runtime::start() { startOnCore(0, false); }
+
+bool Runtime::startOnCore(size_t coreId, bool reservedCore) {
   if (!ready || started) {
-    return;
+    return false;
   }
 
   started = true;
-  taskManager.addTask("ui-runtime", &Runtime::taskEntry, 3);
+  uiCoreId = coreId;
+  uiCoreReserved = reservedCore && coreId > 0;
+
+  if (coreId > 0 && reservedCore) {
+    if (Tasks::runReservedOnCore("ui-runtime", &Runtime::taskEntry, coreId,
+                                 3)) {
+      return true;
+    }
+    warn("Failed to start ui-runtime on reserved core %lu; falling back to "
+         "core 0",
+         static_cast<unsigned long>(coreId));
+  }
+
+  uiCoreId = 0;
+  uiCoreReserved = false;
+  return taskManager.addTaskOnCore("ui-runtime", &Runtime::taskEntry, 0, 3);
 }
 
 void Runtime::invalidate(const Rect &rect) {
@@ -922,9 +1121,39 @@ bool Runtime::registerInputSource(InputSource *inputSource) {
   return true;
 }
 
+bool Runtime::startInputOnCore(size_t coreId) {
+  if (!ready || externalInputPolling) {
+    return false;
+  }
+
+  if (!taskManager.addTaskOnCore("ui-input", &Runtime::inputTaskEntry, coreId,
+                                 2)) {
+    return false;
+  }
+
+  externalInputPolling = true;
+  if (coreId > 0) {
+    taskManager.startCore(coreId);
+  }
+  return true;
+}
+
+void Runtime::inputTaskEntry() {
+  Runtime *runtime = Runtime::GetInstance();
+  while (true) {
+    runtime->pollInputSources();
+    Tasks::yield();
+  }
+}
+
 void Runtime::taskEntry() {
   Runtime *runtime = Runtime::GetInstance();
   while (true) {
+    __atomic_store_n(&runtime->lastActiveCoreId, CPU::currentCoreId(),
+                     __ATOMIC_RELEASE);
+    const uint64_t nextPump =
+        __atomic_load_n(&runtime->totalPumpCount, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&runtime->totalPumpCount, nextPump, __ATOMIC_RELEASE);
     runtime->pump();
     Tasks::yield();
   }
@@ -938,7 +1167,9 @@ void Runtime::pump() {
   Time::TimeManager *timeManager = Time::TimeManager::GetInstance();
   const Time::Duration now = timeManager->uptime();
 
-  pollInputSources();
+  if (!externalInputPolling) {
+    pollInputSources();
+  }
 
   bool stateChanged = false;
   stateChanged = dispatchEvents() || stateChanged;
@@ -1025,9 +1256,10 @@ bool Runtime::drainViewInvalidations() {
   View *screen = screenManager.activeScreen();
   if (screen != nullptr) {
     Optional<Rect> region = screen->takeInvalidation();
-    if (region.has_value()) {
+    while (region.has_value()) {
       invalidate(region.value());
       invalidated = true;
+      region = screen->takeInvalidation();
     }
   }
 
