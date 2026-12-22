@@ -1,4 +1,5 @@
 #include "dtb.hpp"
+#include "boot.hpp"
 
 namespace CPU {
 namespace Boot {
@@ -6,6 +7,9 @@ namespace DTB {
 namespace {
 
 constexpr uint32_t kFdtMagic = 0xD00DFEED;
+constexpr uint32_t kAtagCore = 0x54410001;
+constexpr size_t kLegacyRpiCoreCount = 4;
+constexpr uintptr_t kRpiSpinTableBase = 0xD8;
 constexpr uint32_t kFdtBeginNode = 0x1;
 constexpr uint32_t kFdtEndNode = 0x2;
 constexpr uint32_t kFdtProp = 0x3;
@@ -41,6 +45,15 @@ enum class NodeKind : uint8_t {
 
 uintptr_t gDeviceTreeAddress = 0;
 size_t gCpuCoreCount = 0;
+CoreDescriptor gCores[CPU::Boot::MAX_CORES] = {};
+
+uint32_t readLe32(const void *ptr) {
+  const uint8_t *bytes = static_cast<const uint8_t *>(ptr);
+  return static_cast<uint32_t>(bytes[0]) |
+         (static_cast<uint32_t>(bytes[1]) << 8) |
+         (static_cast<uint32_t>(bytes[2]) << 16) |
+         (static_cast<uint32_t>(bytes[3]) << 24);
+}
 
 uint32_t readBe32(const void *ptr) {
   const uint8_t *bytes = static_cast<const uint8_t *>(ptr);
@@ -48,6 +61,36 @@ uint32_t readBe32(const void *ptr) {
          (static_cast<uint32_t>(bytes[1]) << 16) |
          (static_cast<uint32_t>(bytes[2]) << 8) |
          static_cast<uint32_t>(bytes[3]);
+}
+
+uint64_t readBe64(const void *ptr) {
+  const uint8_t *bytes = static_cast<const uint8_t *>(ptr);
+  return (static_cast<uint64_t>(readBe32(bytes)) << 32) |
+         static_cast<uint64_t>(readBe32(bytes + 4));
+}
+
+uintptr_t defaultRpiSpinTableAddress(size_t coreId) {
+  if (coreId >= kLegacyRpiCoreCount) {
+    return 0;
+  }
+  return kRpiSpinTableBase + coreId * sizeof(uint64_t);
+}
+
+bool tryParseLegacyAtags(uintptr_t deviceTreePhysAddr) {
+  if (deviceTreePhysAddr == 0) {
+    return false;
+  }
+
+  const uint8_t *blob = reinterpret_cast<const uint8_t *>(deviceTreePhysAddr);
+  if (readLe32(blob + 4) != kAtagCore) {
+    return false;
+  }
+
+  gCpuCoreCount = kLegacyRpiCoreCount;
+  for (size_t id = 0; id < kLegacyRpiCoreCount; ++id) {
+    gCores[id] = {id, defaultRpiSpinTableAddress(id), true};
+  }
+  return true;
 }
 
 const uint8_t *alignPtr(const uint8_t *ptr, const uint8_t *limit) {
@@ -136,11 +179,14 @@ bool isCpuNode(const char *name, size_t length) {
          (length == 3 || name[3] == '@');
 }
 
-size_t countCpuNodes(const ParserState &state) {
+size_t parseCpuNodes(const ParserState &state) {
   const uint8_t *cursor = state.structBlock;
   const uint8_t *limit = state.structBlock + state.structSize;
   NodeKind nodeStack[kMaxNodeDepth] = {};
-  bool countedCpuNode[kMaxNodeDepth] = {};
+  bool nodeHasReg[kMaxNodeDepth] = {};
+  uint64_t nodeReg[kMaxNodeDepth] = {};
+  bool nodeHasReleaseAddr[kMaxNodeDepth] = {};
+  uintptr_t nodeReleaseAddr[kMaxNodeDepth] = {};
   bool inCpusNode = false;
   size_t depth = 0;
   size_t cpuCount = 0;
@@ -170,7 +216,10 @@ size_t countCpuNodes(const ParserState &state) {
       }
 
       nodeStack[depth] = nodeKind;
-      countedCpuNode[depth] = false;
+      nodeHasReg[depth] = false;
+      nodeReg[depth] = 0;
+      nodeHasReleaseAddr[depth] = false;
+      nodeReleaseAddr[depth] = 0;
 
       cursor += nameLength + 1;
       cursor = alignPtr(cursor, limit);
@@ -186,7 +235,16 @@ size_t countCpuNodes(const ParserState &state) {
         return 0;
       }
 
-      const NodeKind finishedNode = nodeStack[depth - 1];
+      const size_t currentIndex = depth - 1;
+      const NodeKind finishedNode = nodeStack[currentIndex];
+      if (finishedNode == NodeKind::Cpu && nodeHasReg[currentIndex]) {
+        if (cpuCount < CPU::Boot::MAX_CORES) {
+          gCores[cpuCount] = {nodeReg[currentIndex],
+                              nodeReleaseAddr[currentIndex],
+                              nodeHasReleaseAddr[currentIndex]};
+        }
+        ++cpuCount;
+      }
       --depth;
       if (finishedNode == NodeKind::Cpus) {
         inCpusNode = false;
@@ -207,11 +265,21 @@ size_t countCpuNodes(const ParserState &state) {
         return 0;
       }
 
+      const size_t currentIndex = depth - 1;
       const char *propertyName = state.stringsBlock + nameOffset;
-      if (nodeStack[depth - 1] == NodeKind::Cpu && !countedCpuNode[depth - 1] &&
-          stringsEqual(propertyName, "reg") && propertyLength >= 4) {
-        ++cpuCount;
-        countedCpuNode[depth - 1] = true;
+      if (nodeStack[currentIndex] == NodeKind::Cpu) {
+        if (!nodeHasReg[currentIndex] && stringsEqual(propertyName, "reg") &&
+            propertyLength >= 4) {
+          nodeReg[currentIndex] =
+              propertyLength >= 8 ? readBe64(cursor) : readBe32(cursor);
+          nodeHasReg[currentIndex] = true;
+        } else if (!nodeHasReleaseAddr[currentIndex] &&
+                   stringsEqual(propertyName, "cpu-release-addr") &&
+                   propertyLength >= 4) {
+          nodeReleaseAddr[currentIndex] = static_cast<uintptr_t>(
+              propertyLength >= 8 ? readBe64(cursor) : readBe32(cursor));
+          nodeHasReleaseAddr[currentIndex] = true;
+        }
       }
 
       cursor += propertyLength;
@@ -224,7 +292,7 @@ size_t countCpuNodes(const ParserState &state) {
     case kFdtNop:
       break;
     case kFdtEnd:
-      return cpuCount;
+      return cpuCount > CPU::Boot::MAX_CORES ? CPU::Boot::MAX_CORES : cpuCount;
     default:
       return 0;
     }
@@ -239,16 +307,43 @@ uintptr_t deviceTreeAddress() { return gDeviceTreeAddress; }
 
 size_t cpuCoreCount() { return gCpuCoreCount; }
 
+bool coreDescriptor(size_t index, CoreDescriptor &out) {
+  if (index >= gCpuCoreCount) {
+    return false;
+  }
+
+  out = gCores[index];
+  return true;
+}
+
+uintptr_t spinTableAddress(size_t coreId) {
+  for (size_t i = 0; i < gCpuCoreCount; ++i) {
+    if (gCores[i].coreId == coreId && gCores[i].hasReleaseAddr &&
+        gCores[i].releaseAddr != 0) {
+      return gCores[i].releaseAddr;
+    }
+  }
+
+  return defaultRpiSpinTableAddress(coreId);
+}
+
 bool processDeviceTree(uintptr_t deviceTreePhysAddr) {
   gDeviceTreeAddress = deviceTreePhysAddr;
   gCpuCoreCount = 0;
+  for (size_t i = 0; i < CPU::Boot::MAX_CORES; ++i) {
+    gCores[i] = {};
+  }
+
+  if (tryParseLegacyAtags(deviceTreePhysAddr)) {
+    return true;
+  }
 
   ParserState state = {};
   if (!loadParserState(deviceTreePhysAddr, state)) {
     return false;
   }
 
-  gCpuCoreCount = countCpuNodes(state);
+  gCpuCoreCount = parseCpuNodes(state);
   return gCpuCoreCount > 0;
 }
 

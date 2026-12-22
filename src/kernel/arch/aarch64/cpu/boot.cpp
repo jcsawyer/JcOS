@@ -3,19 +3,45 @@
 
 #include "../barrier.hpp"
 #include <arch/cpu.hpp>
+#include <bsp/raspberrypi/memory.hpp>
+#include <exception.hpp>
 #include <main.hpp>
 #include <memory/mmu.hpp>
 #include <stdint.h>
-
-namespace CPU {
-namespace Boot {
+#include <time.hpp>
+#include <time/duration.hpp>
 
 namespace {
 
 constexpr size_t kReleasedCoreBootStackSize = 64 * 1024;
-ReleasedCoreWork gReleasedCoreWork = nullptr;
+CPU::Boot::ReleasedCoreWork gReleasedCoreWork = nullptr;
+volatile uint8_t gCoreStates[CPU::Boot::MAX_CORES] = {};
+
+void cleanDataCacheLine(const volatile void *addr) {
+  asm volatile("dc cvac, %0" : : "r"(addr) : "memory");
+  Barrier::dsb_sy();
+}
+
+void wakeFirmwareSpinTable(size_t coreId) {
+  const uintptr_t spinTablePhys = CPU::Boot::DTB::spinTableAddress(coreId);
+  if (spinTablePhys == 0 ||
+      spinTablePhys + sizeof(uint64_t) > Memory::physCodeStart()) {
+    return;
+  }
+
+  auto *spinSlot = reinterpret_cast<volatile uint64_t *>(
+      Memory::bootCoreStackStart() + spinTablePhys);
+  if (__atomic_load_n(spinSlot, __ATOMIC_ACQUIRE) == 0) {
+    __atomic_store_n(spinSlot, static_cast<uint64_t>(Memory::physCodeStart()),
+                     __ATOMIC_RELEASE);
+    cleanDataCacheLine(spinSlot);
+  }
+}
 
 } // namespace
+
+namespace CPU {
+namespace Boot {
 
 extern "C" {
 volatile uint8_t BOOT_CORE_RELEASE_FLAGS[MAX_CORES]
@@ -29,14 +55,28 @@ bool processDeviceTree(uintptr_t deviceTreePhysAddr) {
 }
 
 bool releaseCore(size_t coreId) {
-  if (coreId >= MAX_CORES) {
+  if (coreId >= MAX_CORES || coreId == CPU::currentCoreId()) {
     return false;
   }
 
+  __atomic_store_n(&gCoreStates[coreId],
+                   static_cast<uint8_t>(CoreState::Releasing),
+                   __ATOMIC_RELEASE);
   __atomic_store_n(&BOOT_CORE_RELEASE_FLAGS[coreId], 1, __ATOMIC_RELEASE);
-  Barrier::dmb_sy();
+  cleanDataCacheLine(&BOOT_CORE_RELEASE_FLAGS[coreId]);
+  wakeFirmwareSpinTable(coreId);
+  Barrier::dsb_sy();
   CPU::sendEvent();
   return true;
+}
+
+bool bootSecondaryCore(size_t coreId, ReleasedCoreWork work) {
+  if (coreId >= MAX_CORES || coreId == CPU::currentCoreId()) {
+    return false;
+  }
+
+  setReleasedCoreWork(work);
+  return releaseCore(coreId);
 }
 
 bool isCoreReleased(size_t coreId) {
@@ -48,9 +88,60 @@ bool isCoreReleased(size_t coreId) {
          0;
 }
 
-void setReleasedCoreWork(ReleasedCoreWork work) { gReleasedCoreWork = work; }
+CoreState coreState(size_t coreId) {
+  if (coreId >= MAX_CORES) {
+    return CoreState::Parked;
+  }
+  if (coreId == 0) {
+    return CoreState::Online;
+  }
 
-ReleasedCoreWork releasedCoreWork() { return gReleasedCoreWork; }
+  return static_cast<CoreState>(
+      __atomic_load_n(&gCoreStates[coreId], __ATOMIC_ACQUIRE));
+}
+
+bool isCoreOnline(size_t coreId) {
+  return coreState(coreId) == CoreState::Online;
+}
+
+bool waitForCoreOnline(size_t coreId, uint64_t timeoutMillis) {
+  if (coreId >= MAX_CORES) {
+    return false;
+  }
+
+  if (isCoreOnline(coreId)) {
+    return true;
+  }
+
+  Time::TimeManager *timeManager = Time::TimeManager::GetInstance();
+  const Time::Duration deadline =
+      timeManager->uptime() + Time::Duration::from_millis(timeoutMillis);
+
+  while (timeManager->uptime() < deadline) {
+    if (isCoreOnline(coreId)) {
+      return true;
+    }
+    CPU::sendEvent();
+    CPU::nop();
+  }
+
+  return isCoreOnline(coreId);
+}
+
+void setReleasedCoreWork(ReleasedCoreWork work) {
+  __atomic_store_n(&gReleasedCoreWork, work, __ATOMIC_RELEASE);
+}
+
+ReleasedCoreWork releasedCoreWork() {
+  return __atomic_load_n(&gReleasedCoreWork, __ATOMIC_ACQUIRE);
+}
+
+bool isValidReleasedCoreStackAddress(size_t address) {
+  const size_t start =
+      reinterpret_cast<size_t>(&RELEASED_CORE_BOOT_STACKS[0][0]);
+  const size_t end = start + sizeof(RELEASED_CORE_BOOT_STACKS);
+  return address >= start && address < end;
+}
 
 } // namespace Boot
 } // namespace CPU
@@ -58,12 +149,25 @@ ReleasedCoreWork releasedCoreWork() { return gReleasedCoreWork; }
 namespace {
 
 [[noreturn]] void runReleasedCore(size_t coreId) {
-  __atomic_store_n(&CPU::Boot::BOOT_CORE_RELEASE_FLAGS[coreId], 0,
-                   __ATOMIC_RELEASE);
+  Exception::handlingInit();
+
+  if (coreId < CPU::Boot::MAX_CORES) {
+    __atomic_store_n(&gCoreStates[coreId],
+                     static_cast<uint8_t>(CPU::Boot::CoreState::Online),
+                     __ATOMIC_RELEASE);
+    Barrier::dsb_sy();
+    CPU::sendEvent();
+  }
 
   if (CPU::Boot::ReleasedCoreWork work = CPU::Boot::releasedCoreWork();
       work != nullptr) {
     work(coreId);
+  }
+
+  if (coreId < CPU::Boot::MAX_CORES) {
+    __atomic_store_n(&gCoreStates[coreId],
+                     static_cast<uint8_t>(CPU::Boot::CoreState::Halted),
+                     __ATOMIC_RELEASE);
   }
 
   CPU::waitForever();
@@ -154,10 +258,13 @@ _start_released_core(uint64_t phys_kernel_tables_base_addr,
 
     Memory::MMU()->enableMMUAndCaching(phys_kernel_tables_base_addr);
 
-    asm volatile("mov x29, xzr");
-    asm volatile("mov x30, xzr");
-    asm volatile("mov x0, %0" : : "r"(coreId) : "x0");
-    asm volatile("eret");
+    asm volatile("mov x0, %0\n"
+                 "mov x29, xzr\n"
+                 "mov x30, xzr\n"
+                 "eret\n"
+                 :
+                 : "r"(coreId)
+                 : "x0", "memory");
   }
 
   if (current_el == 0b0100) {

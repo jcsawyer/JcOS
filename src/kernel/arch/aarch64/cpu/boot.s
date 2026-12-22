@@ -42,7 +42,7 @@ _start:
 	and	x20, x20, 0b11
 	ldr	x2, BOOT_CORE_ID
 	cmp	x20, x2
-	b.ne	.L_secondary_parking_loop
+	b.ne	.L_secondary_entry
 
 	// If execution reaches here, it is the boot core.
 	// set up EL1
@@ -97,15 +97,31 @@ _start:
 	// Jump to cpp code. x0, x1, x2 and x3 hold the function arguments for _start_cpp().
 	b	_start_cpp
 
+	// Ensure secondary cores running at EL3 drop to EL2 before parking.
+.L_secondary_entry:
+	mrs	x0, CurrentEL
+	and	x0, x0, #12
+	cmp	x0, #12
+	b.ne	.L_secondary_parking_loop
+	mov	x2, #0x5b1
+	msr	scr_el3, x2
+	mov	x2, #0x3c9
+	msr	spsr_el3, x2
+	adr	x2, .L_secondary_parking_loop
+	msr	elr_el3, x2
+	eret
+
 	// Park secondary cores until their release flag is set.
 .L_secondary_parking_loop:
 	cmp	x20, #16
 	b.hs	.L_parking_loop
-	wfe
 	ADR_REL	x3, BOOT_CORE_RELEASE_FLAGS
 	ldrb	w4, [x3, x20]
-	cbz	w4, .L_secondary_parking_loop
+	cbnz	w4, .L_secondary_released
+	wfe
+	b	.L_secondary_parking_loop
 
+.L_secondary_released:
 	// Load the base address of the kernel's translation tables.
 	ldr	x0, PHYS_KERNEL_TABLES_BASE_ADDR // patched post-link
 

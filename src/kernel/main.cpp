@@ -1,5 +1,7 @@
+#include "arch/aarch64/cpu/boot.hpp"
 #include "arch/aarch64/cpu/dtb.hpp"
 #include "bsp/raspberrypi/raspberrypi.hpp"
+#include <arch/cpu.hpp>
 #include <bsp/bsp.hpp>
 #include <bsp/raspberrypi/memory/mmu.hpp>
 #include <console/console.hpp>
@@ -20,7 +22,23 @@
 #include <synchronization.hpp>
 #include <syscall.hpp>
 
-namespace {} // namespace
+namespace {
+
+volatile uint64_t gSecondaryCoreReportedId = ~0ULL;
+volatile uint64_t gSecondaryCoreHeartbeats = 0;
+
+void secondaryCoreEntry(size_t coreId) {
+  const uint64_t actualCoreId = static_cast<uint64_t>(CPU::currentCoreId());
+  __atomic_store_n(&gSecondaryCoreReportedId, actualCoreId, __ATOMIC_RELEASE);
+  __atomic_store_n(&gSecondaryCoreHeartbeats, 1, __ATOMIC_RELEASE);
+  (void)coreId;
+
+  while (true) {
+    CPU::waitForEvent();
+  }
+}
+
+} // namespace
 
 extern "C" void putchar_(const char c) {
   Console::Console *console = Console::Console::GetInstance();
@@ -160,6 +178,15 @@ void memoryUiDemoTask() {
   if (CPU::Boot::DTB::cpuCoreCount() > 0) {
     info("Device tree reports %u CPU core(s)",
          static_cast<unsigned int>(CPU::Boot::DTB::cpuCoreCount()));
+    for (size_t i = 0; i < CPU::Boot::DTB::cpuCoreCount(); ++i) {
+      CPU::Boot::DTB::CoreDescriptor core = {};
+      if (CPU::Boot::DTB::coreDescriptor(i, core)) {
+        info("  Core %lu (spin-table: 0x%08lx)",
+             static_cast<unsigned long>(core.coreId),
+             static_cast<unsigned long>(
+                 CPU::Boot::DTB::spinTableAddress(core.coreId)));
+      }
+    }
   } else {
     info("Device tree CPU core count unavailable");
   }
@@ -193,6 +220,27 @@ void memoryUiDemoTask() {
   Time::TimeManager *timeManager = Time::TimeManager::GetInstance();
   info("Timer test, spinning for 1 second...");
   timeManager->spinFor(Time::Duration::from_secs(1));
+
+  if (CPU::Boot::DTB::cpuCoreCount() != 1) {
+    info("Releasing secondary core 1...");
+    if (CPU::Boot::bootSecondaryCore(1, secondaryCoreEntry) &&
+        CPU::Boot::waitForCoreOnline(1, 1000)) {
+      const Time::Duration heartbeatDeadline =
+          timeManager->uptime() + Time::Duration::from_millis(200);
+      while (__atomic_load_n(&gSecondaryCoreHeartbeats, __ATOMIC_ACQUIRE) ==
+                 0 &&
+             timeManager->uptime() < heartbeatDeadline) {
+        CPU::nop();
+      }
+      info("Secondary core 1 online (MPIDR core id=%lu, heartbeats=%lu)",
+           static_cast<unsigned long>(__atomic_load_n(&gSecondaryCoreReportedId,
+                                                      __ATOMIC_ACQUIRE)),
+           static_cast<unsigned long>(__atomic_load_n(&gSecondaryCoreHeartbeats,
+                                                      __ATOMIC_ACQUIRE)));
+    } else {
+      warn("Secondary core 1 failed to come online");
+    }
+  }
 
   // Uncomment to verify backtrace output on a real device from the boot/kernel
   // stack. This intentionally triggers a synchronous abort.

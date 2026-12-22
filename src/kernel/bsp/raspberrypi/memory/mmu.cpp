@@ -1,6 +1,7 @@
 #include "mmu.hpp"
 #include "../../../memory/mmu.hpp"
 #include "../memory.hpp"
+#include <arch/aarch64/cpu/boot.hpp>
 #include <arch/aarch64/memory/mmu/translation_table.hpp>
 #include <container/vector.hpp>
 #include <panic.hpp>
@@ -306,6 +307,10 @@ bool isValidCodeAddress(size_t address) {
 bool isValidCurrentStackAddress(size_t address) {
   if (address >= bootCoreStackStart() &&
       address < bootCoreStackEndExclusive()) {
+    return true;
+  }
+
+  if (CPU::Boot::isValidReleasedCoreStackAddress(address)) {
     return true;
   }
 
