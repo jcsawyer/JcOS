@@ -140,10 +140,10 @@ extern "C" [[noreturn]] void _released_core_main(size_t coreId) {
   runReleasedCore(coreId);
 }
 
-extern "C" [[noreturn]] void _start_released_core(
-    uint64_t phys_kernel_tables_base_addr,
-    uint64_t virt_released_core_stack_end_exclusive_addr,
-    uint64_t virt_released_core_main_addr, size_t coreId) {
+extern "C" [[noreturn]] void
+_start_released_core(uint64_t phys_kernel_tables_base_addr,
+                     uint64_t virt_released_core_stack_end_exclusive_addr,
+                     uint64_t virt_released_core_main_addr, size_t coreId) {
   uint64_t current_el = 0;
   asm volatile("mrs %0, CurrentEL" : "=r"(current_el));
   current_el &= 0b1100;

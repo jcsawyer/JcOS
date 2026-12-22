@@ -168,7 +168,10 @@ void RaspberryPi::postInitSPI0() {}
 
 void RaspberryPi::postInitRng() {}
 
-void RaspberryPi::postInitDisplay() {}
+void RaspberryPi::postInitDisplay() {
+  getDisplay()->setRotation(
+      Driver::Display::Display::Rotation::InvertedPortrait);
+}
 
 void RaspberryPi::postInitTouchPanel() {
   getTouchPanel()->setRotation(getDisplay()->rotation());
